@@ -5,6 +5,8 @@ import pandas as pd
 import yfinance as yf
 import xgboost as xgb
 from dotenv import load_dotenv
+import asyncio
+from langchain_mcp_adapters.client import MultiServerMCPClient
 
 # LangChain & Tools
 from langchain_core.documents import Document
@@ -28,6 +30,12 @@ script_dir = (
     else os.getcwd()
 )
 load_dotenv(os.path.join(script_dir, ".env"))
+
+# yfinance otherwise stores its SQLite timezone cache in the user cache folder,
+# which may be unavailable in restricted or deployed Streamlit environments.
+yfinance_cache_dir = os.path.join(script_dir, ".yfinance_cache")
+os.makedirs(yfinance_cache_dir, exist_ok=True)
+yf.set_tz_cache_location(yfinance_cache_dir)
 
 set_identity("Enterprise Risk AI user@example.com")
 tavily_client = TavilyClient(api_key=os.environ.get("TAVILY_API_KEY"))
@@ -65,6 +73,17 @@ PORTFOLIO_TICKERS = [
     "COTY",
     "IFF",
 ]
+
+# Alpha Vantage publishes more tools than the OpenAI request limit permits.
+# Keep only the market-data tools used by the prompts in this application.
+ALPHA_VANTAGE_TOOL_NAMES = {
+    "GLOBAL_QUOTE",
+    "REALTIME_BULK_QUOTES",
+    "SMA",
+    "EMA",
+    "MACD",
+    "RSI",
+}
 
 
 # ---------------------------------------------------------
@@ -126,6 +145,11 @@ def load_and_train_financial_model():
             pass
 
     master_df = pd.DataFrame(records).dropna()
+    if master_df.empty:
+        raise RuntimeError(
+            "No financial records were downloaded. Check the network connection "
+            "and the ticker list, then retry."
+        )
     master_df = master_df.sort_values(by=["Company", "Fiscal Year"])
 
     feature_rows = []
@@ -138,6 +162,8 @@ def load_and_train_financial_model():
         feature_rows.append(group)
 
     # Update master_df to permanently include the new engineered columns
+    if not feature_rows:
+        raise RuntimeError("No companies had enough financial data to build features.")
     master_df = pd.concat(feature_rows, ignore_index=True)
 
     # Create the clean training dataset by dropping rows with NaN target values
@@ -152,6 +178,11 @@ def load_and_train_financial_model():
     ]
     X = train_df[feature_cols]
     y = train_df["Target_Revenue"]
+
+    if train_df.empty:
+        raise RuntimeError(
+            "Not enough year-over-year data was available to train the model."
+        )
 
     model = xgb.XGBRegressor(
         n_estimators=100, learning_rate=0.05, max_depth=4, random_state=42
@@ -171,13 +202,15 @@ def initialize_vector_database():
     embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
     vectorstore = Chroma(persist_directory=db_path, embedding_function=embeddings)
 
-    existing_data = vectorstore.get()
-    existing_sources = {
-        meta.get("source") for meta in existing_data.get("metadatas", []) if meta
-    }
-    missing_tickers = [
-        t for t in PORTFOLIO_TICKERS if f"SEC_{t}_10-K" not in existing_sources
-    ]
+    missing_tickers = []
+    for ticker in PORTFOLIO_TICKERS:
+        source_name = f"SEC_{ticker}_10-K"
+        # Only ask for 1 document chunk matching this specific ticker
+        existing = vectorstore.get(where={"source": source_name}, limit=1)
+
+        # If it returns empty, we know we need to download it
+        if not existing.get("ids"):
+            missing_tickers.append(ticker)
 
     if missing_tickers:
         new_docs = []
@@ -328,13 +361,6 @@ if st.button("Execute Intelligence Workflow", type="primary"):
     if not selected_entities:
         st.warning("Please select at least one entity from the sidebar.")
     else:
-        llm = ChatOpenAI(
-            model="gpt-5.6-luna",
-            temperature=0.5,
-            model_kwargs={"reasoning_effort": "none"},
-        )
-        agent_executor = create_agent(model=llm, tools=tools)
-
         system_instruction = """
         You are a Lead Risk Services AI Analyst.
         MANDATORY AUDIT RULE: Every quantitative claim, forecast, historical metric, and risk factor you output MUST be immediately followed by an inline citation bracket detailing the exact tool used.
@@ -348,30 +374,100 @@ if st.button("Execute Intelligence Workflow", type="primary"):
                 f"Execute a comprehensive Risk & Forecast Audit on {entities_str}:\n"
                 "1. Run predict_revenue_xgboost on the companies to get their quantitative baseline projections.\n"
                 "2. Query SEC_Policy_RAG for their top stated supply chain, data center, or hardware risks in their 10-Ks.\n"
-                "3. Use search_live_web to verify if any semiconductor shortages, memory pricing shifts, or network security threats have materialized recently.\n"
-                "4. Synthesize everything into an audited comparative report highlighting shared vulnerabilities."
+                "3. Use Alpha Vantage tools to retrieve real-time stock quotes and technical indicators to verify market reactions.\n"
+                "4. Use search_live_web to verify if any semiconductor shortages, memory pricing shifts, or network security threats have materialized recently.\n"
+                "5. Synthesize everything into an audited comparative report highlighting shared vulnerabilities."
             )
         else:
             user_query = (
                 f"Execute a deep-dive analysis on {entities_str}:\n"
                 "1. Extract their historical financial metrics and run predict_revenue_xgboost.\n"
                 "2. Query SEC_Policy_RAG to summarize their core operational vulnerabilities.\n"
-                "3. Synthesize the findings into an audited single-entity report."
+                "3. Use Alpha Vantage tools to fetch their real-time quote data.\n"
+                "4. Synthesize the findings into an audited single-entity report."
             )
 
-        with st.spinner(f"Agent orchestrating toolchain for {entities_str}..."):
-            response = agent_executor.invoke(
-                {
-                    "messages": [
-                        SystemMessage(content=system_instruction),
-                        ("user", user_query),
-                    ]
-                }
-            )
+        # ---------------------------------------------------------
+        # Asynchronous MCP Execution Wrapper
+        # ---------------------------------------------------------
+        async def run_mcp_workflow():
+            # 1. Securely load the API key
+            api_key = os.environ.get("ALPHAVANTAGE_API_KEY", "").strip()
 
+            if not api_key:
+                st.error("🚨 Missing ALPHAVANTAGE_API_KEY in your .env file.")
+                return
+
+            with st.spinner(
+                f"Connecting to Cloud MCP & orchestrating toolchain for {entities_str}..."
+            ):
+
+                # 2. The /mcp endpoint uses the modern Streamable HTTP transport.
+                mcp_client = MultiServerMCPClient(
+                    {
+                        "alpha_vantage": {
+                            "transport": "streamable_http",
+                            "url": f"https://mcp.alphavantage.co/mcp?apikey={api_key}",
+                        }
+                    }
+                )
+
+                # 3. Extract live tools and merge with your local XGBoost/RAG tools
+                try:
+                    mcp_tools = await mcp_client.get_tools()
+                except Exception as exc:
+                    nested_errors = getattr(exc, "exceptions", ())
+                    details = "; ".join(str(error) for error in nested_errors) or str(
+                        exc
+                    )
+                    st.error(f"Unable to connect to Alpha Vantage MCP: {details}")
+                    return None
+                selected_mcp_tools = [
+                    mcp_tool
+                    for mcp_tool in mcp_tools
+                    if mcp_tool.name in ALPHA_VANTAGE_TOOL_NAMES
+                ]
+                if not selected_mcp_tools:
+                    st.error("Alpha Vantage connected but returned no supported tools.")
+                    return None
+
+                all_tools = tools + selected_mcp_tools
+
+                # 4. Initialize the agent (Reasoning disabled for standard tool-calling)
+                llm = ChatOpenAI(
+                    model="gpt-5.6-luna",
+                    temperature=0.5,
+                    reasoning_effort="none",
+                )
+
+                agent_executor = create_agent(model=llm, tools=all_tools)
+
+                # 5. Execute the agent asynchronously
+                return await agent_executor.ainvoke(
+                    {
+                        "messages": [
+                            SystemMessage(content=system_instruction),
+                            ("user", user_query),
+                        ]
+                    }
+                )
+
+        # Execute the async function synchronously within Streamlit
+        response = asyncio.run(run_mcp_workflow())
+
+        if response is None:
+            st.stop()
+
+        # ---------------------------------------------------------
+        # Render the Output
+        # ---------------------------------------------------------
         st.markdown("---")
         st.subheader("Final Audited Risk & Forecast Report")
-        st.write(response["messages"][-1].content)
+        messages = response.get("messages", [])
+        if not messages:
+            st.error("The agent completed without returning a report.")
+            st.stop()
+        st.write(messages[-1].content)
 
         st.markdown("---")
         st.subheader("Quantitative Projections Data (Live XGBoost Engine)")
@@ -379,7 +475,7 @@ if st.button("Execute Intelligence Workflow", type="primary"):
         # Displaying the underlying Dataframe for transparency
         filtered_df = master_df[master_df["Company"].isin(selected_entities)].copy()
 
-        # Formatting for display
+        # Formatting for display (Maintaining single consolidated date column)
         filtered_df["Fiscal Year"] = filtered_df["Fiscal Year"].dt.strftime("%Y")
         st.dataframe(
             filtered_df[
